@@ -1,0 +1,7 @@
+# собранные файлы — публикуются в GitHub Releases, а не в истории git
+dist/
+
+# служебный мусор Windows
+Thumbs.db
+desktop.ini
+*.log
