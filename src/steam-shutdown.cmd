@@ -32,6 +32,62 @@ param(
 
 $ErrorActionPreference = 'Continue'
 
+# ---------------------- защита от случайного выключения ----------------------
+# Если выключение уже запланировано, то закрытие окна (крестик) или Ctrl+C
+# отменяют его через "shutdown /a", вместо того чтобы молча оставить таймер.
+try {
+    if (-not ('SteamShutdownGuard' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+
+public static class SteamShutdownGuard
+{
+    private delegate bool HandlerRoutine(uint ctrlType);
+    private static HandlerRoutine _handler;
+    private static volatile bool _pending;
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetConsoleCtrlHandler(HandlerRoutine handler, bool add);
+
+    public static bool Pending
+    {
+        get { return _pending; }
+        set { _pending = value; }
+    }
+
+    public static void Install()
+    {
+        _handler = new HandlerRoutine(OnControl);
+        SetConsoleCtrlHandler(_handler, true);
+    }
+
+    private static bool OnControl(uint ctrlType)
+    {
+        // 0 = Ctrl+C, 1 = Ctrl+Break, 2 = закрытие окна, 5 = выход, 6 = выключение
+        if (!_pending) return false;
+        _pending = false;
+        try
+        {
+            var psi = new ProcessStartInfo("shutdown.exe", "/a");
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;
+            psi.RedirectStandardOutput = true;
+            psi.RedirectStandardError = true;
+            using (var p = Process.Start(psi)) { p.WaitForExit(3000); }
+        }
+        catch { }
+        Environment.Exit(0);
+        return true;
+    }
+}
+'@
+    }
+    [SteamShutdownGuard]::Install()
+} catch { }
+
+
 # ---------------------- настройки ----------------------
 $quietMinutes  = 5      # минут "тишины", после которых считаем, что всё готово
 $checkSeconds  = 30     # как часто проверять состояние
@@ -262,9 +318,9 @@ while ($true) {
             else {
                 Write-Host ''
                 Write-Host "[$now] Всё скачано и установлено." -ForegroundColor Green
-                Write-Host ("ПК выключится через {0} сек. Передумали? Выполните:  shutdown /a" -f $shutdownDelay) -ForegroundColor Green
 
                 if ($closeSteam -and (Test-Path -LiteralPath $info.Exe)) {
+                    Write-Host 'Закрываю Steam...' -ForegroundColor DarkGray
                     try {
                         Start-Process -FilePath $info.Exe -ArgumentList '-shutdown' -WindowStyle Hidden
                         Start-Sleep -Seconds 25
@@ -272,6 +328,16 @@ while ($true) {
                 }
 
                 & shutdown.exe /s /t $shutdownDelay /c "Steam: downloads finished. Cancel: shutdown /a"
+                if ($LASTEXITCODE -ne 0) {
+                    Write-Host ("Не удалось запланировать выключение (код {0}). ПК не выключится." -f $LASTEXITCODE) -ForegroundColor Red
+                    break
+                }
+
+                # с этого момента таймер стоит в Windows: закрытие окна или Ctrl+C его отменят
+                try { [SteamShutdownGuard]::Pending = $true } catch { }
+
+                Write-Host ("ПК выключится через {0} сек. Передумали? Выполните:  shutdown /a" -f $shutdownDelay) -ForegroundColor Green
+                Write-Host 'Или просто закройте это окно (крестик) — выключение отменится.' -ForegroundColor DarkGray
                 break
             }
         }
