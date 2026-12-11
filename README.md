@@ -104,12 +104,6 @@ Invoke-PS2EXE -InputFile $temp -OutputFile 'dist\steam-shutdown.exe' `
 Remove-Item $temp
 ```
 
-`dist\` в `.gitignore`, поэтому готовая сборка прикрепляется к GitHub Release:
-
-```bat
-gh release create v1.0.0 dist\steam-shutdown.exe --title "v1.0.0" --notes "Первый релиз"
-```
-
 ## Удаление
 
 Удалить папку `steam-shutdown` целиком. В системе ничего не прописывается, заданий
