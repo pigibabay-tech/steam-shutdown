@@ -84,25 +84,9 @@ dist/                    собранные файлы, в git не попада
 Файл `src/steam-shutdown.cmd` — один самодостаточный файл: batch-заголовок вырезает
 PowerShell-часть во временный `.ps1`, запускает её и удаляет.
 
-## Сборка exe
+## Сборка
 
-Нужен модуль [ps2exe](https://www.powershellgallery.com/packages/ps2exe):
-
-```powershell
-Install-Module ps2exe -Scope CurrentUser
-Import-Module ps2exe
-
-# вырезаем PowerShell-часть из .cmd и собираем exe
-$cmd  = 'src\steam-shutdown.cmd'
-$temp = Join-Path $env:TEMP 'steam-shutdown-build.ps1'
-$text = [IO.File]::ReadAllText($cmd)
-[IO.File]::WriteAllText($temp, $text.Substring($text.LastIndexOf('#:PSMAIN') + 8), (New-Object Text.UTF8Encoding($true)))
-
-Invoke-PS2EXE -InputFile $temp -OutputFile 'dist\steam-shutdown.exe' `
-    -Title 'Steam Shutdown' -Product 'Steam Shutdown' -Version '1.0.0.0'
-
-Remove-Item $temp
-```
+Как собрать `exe` из исходника — в [BUILD.md](BUILD.md).
 
 ## Удаление
 
