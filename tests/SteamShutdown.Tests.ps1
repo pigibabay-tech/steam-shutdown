@@ -85,6 +85,13 @@ Describe 'Флаги состояния' {
         Test-ActiveFlags 518 | Should Be $false
         Test-DeferredFlags 518 | Should Be $true
     }
+    It 'пауза у установленной игры без бита 2 (516) — не активна и не отложена' {
+        Test-ActiveFlags 516 | Should Be $false
+        Test-DeferredFlags 516 | Should Be $false
+    }
+    It 'бит 0x400 входит в активные (1026 считается работой — безопасное ожидание)' {
+        Test-ActiveFlags 1026 | Should Be $true
+    }
 }
 
 Describe 'Get-FinalVerdict' {
@@ -106,6 +113,16 @@ Describe 'Get-FinalVerdict' {
         $v = Get-FinalVerdict -Flags 518 -HasDownloadingData $false
         $v.Ready | Should Be $false
         $v.Reason | Should Match 'паузе'
+    }
+    It 'пауза без бита 2 (516) — не готово' {
+        $v = Get-FinalVerdict -Flags 516 -HasDownloadingData $false
+        $v.Ready | Should Be $false
+        $v.Reason | Should Match 'паузе'
+    }
+    It '1026 (активный бит 0x400 + 0x2) — не готово' {
+        $v = Get-FinalVerdict -Flags 1026 -HasDownloadingData $false
+        $v.Ready | Should Be $false
+        $v.Reason | Should Match 'загрузка'
     }
     It 'обновление не завершено — не готово' {
         $v = Get-FinalVerdict -Flags 6 -HasDownloadingData $false
@@ -154,6 +171,49 @@ Describe 'Обратный отсчёт и отмена' {
     }
 }
 
+Describe 'Защита от выключения после отмены' {
+    It 'активный отсчёт и открытое окно не блокируют' {
+        $cd = New-CountdownState -Seconds 10
+        $gate = [pscustomobject]@{ Cancelled = $false }
+        Test-ShutdownBlocked -Countdown $cd -Gate $gate -FormDisposed $false | Should Be $false
+    }
+    It 'отменённый отсчёт блокирует выключение' {
+        $cd = New-CountdownState -Seconds 10
+        Stop-Countdown -Countdown $cd
+        Test-ShutdownBlocked -Countdown $cd -Gate ([pscustomobject]@{ Cancelled = $false }) -FormDisposed $false | Should Be $true
+    }
+    It 'отменённый гейт (закрытие окна) блокирует выключение' {
+        $cd = New-CountdownState -Seconds 10
+        Test-ShutdownBlocked -Countdown $cd -Gate ([pscustomobject]@{ Cancelled = $true }) -FormDisposed $false | Should Be $true
+    }
+    It 'закрытое окно или отсутствие состояния блокирует выключение' {
+        $cd = New-CountdownState -Seconds 10
+        Test-ShutdownBlocked -Countdown $cd -Gate $null -FormDisposed $true | Should Be $true
+        Test-ShutdownBlocked -Countdown $null -Gate $null -FormDisposed $false | Should Be $true
+    }
+}
+
+Describe 'Кэш размера папки загрузки' {
+    It 'повторно не считает папку до истечения срока и пересчитывает после' {
+        $dir = Join-Path $script:TestRoot ('size-' + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        try {
+            [IO.File]::WriteAllText((Join-Path $dir 'a.bin'), ('x' * 100))
+            $cache = @{}
+            $now = [DateTime]::Now
+            $s1 = Get-CachedDirSize -Path $dir -Cache $cache -MaxAgeSeconds 120 -Now $now
+            $s1 | Should Be 100
+            [IO.File]::WriteAllText((Join-Path $dir 'b.bin'), ('y' * 50))
+            $s2 = Get-CachedDirSize -Path $dir -Cache $cache -MaxAgeSeconds 120 -Now $now.AddSeconds(60)
+            $s2 | Should Be 100
+            $s3 = Get-CachedDirSize -Path $dir -Cache $cache -MaxAgeSeconds 120 -Now $now.AddSeconds(121)
+            $s3 | Should Be 150
+        } finally {
+            Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
 Describe 'Get-SteamSnapshot и Test-WatchedReady' {
     It 'находит активную загрузку и запоминает игру' {
         # 260 = 0x104: установлена (4) + идёт загрузка (0x100)
@@ -176,6 +236,16 @@ Describe 'Get-SteamSnapshot и Test-WatchedReady' {
             $snap.Errors.Count | Should Be 0
             $snap.Partials.Count | Should Be 1
             $watched.ContainsKey('20') | Should Be $true
+        } finally { Remove-FakeLibrary $lib }
+    }
+    It 'читает кириллицу в названии манифеста (UTF-8 без BOM)' {
+        $lib = New-FakeLibrary -Name 'cyr' -Manifests @{ '11' = '"name" "Тестовая игра" "StateFlags" "260"' }
+        try {
+            $info = [pscustomobject]@{ Exe = 'C:\fake\steam.exe'; Libraries = @($lib) }
+            $snap = Get-SteamSnapshot -Info $info -Watched @{} -SizeCache @{} -SkipProcessCheck -SkipSizes
+            $snap.Errors.Count | Should Be 0
+            $snap.BusyApps.Count | Should Be 1
+            $snap.BusyApps[0].Name | Should Be 'Тестовая игра'
         } finally { Remove-FakeLibrary $lib }
     }
     It 'повреждённый манифест — ошибка чтения (fail-closed)' {
@@ -305,6 +375,38 @@ Describe 'Invoke-WaitStep: переходы ожидания' {
             $step.Action | Should Be 'Hold'
             $state.QuietCount | Should Be 0
         } finally { Remove-FakeLibrary $lib }
+    }
+    It 'с -AllowIdle отсчёт тишины идёт без увиденной активности' {
+        $lib = New-FakeLibrary -Name 'allowidle' -Manifests @{ '75' = '"name" "Idle" "StateFlags" "4"' }
+        try {
+            $info = [pscustomobject]@{ Exe = 'C:\fake\steam.exe'; Libraries = @($lib) }
+            $state = [pscustomobject]@{ SawActivity = $false; QuietCount = 0; QuietLimit = 2; CheckSeconds = 30; AllowIdle = $true }
+            $step = Invoke-WaitStep -State $state -Info $info -Watched @{} -SizeCache @{} -SkipProcessCheck
+            $step.Action | Should Be 'Quiet'
+            $state.QuietCount | Should Be 1
+        } finally { Remove-FakeLibrary $lib }
+    }
+}
+
+Describe 'Консольный запуск .cmd' {
+    It 'понимает явный ключ -Console и не падает с дублем параметра' {
+        $cmdFull = (Resolve-Path (Join-Path $testDir '..\src\steam-shutdown.cmd')).Path
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = 'cmd.exe'
+        $psi.Arguments = '/c ""' + $cmdFull + '" -Console -Once < NUL"'
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $p = [System.Diagnostics.Process]::Start($psi)
+        $out = $p.StandardOutput.ReadToEnd()
+        $err = $p.StandardError.ReadToEnd()
+        $finished = $p.WaitForExit(60000)
+        if (-not $finished) { try { $p.Kill() } catch { } }
+        $finished | Should Be $true
+        $all = $out + "`n" + $err
+        $all | Should Not Match 'ParameterAlreadyBound'
+        if ($p.ExitCode -ne 0) { $all | Should Not Match '"Console"' }
     }
 }
 

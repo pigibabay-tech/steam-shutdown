@@ -8,12 +8,17 @@ rem  This header unpacks that part to a temp .ps1 and runs it in
 rem  console mode. The public windowed exe is built from the same
 rem  PowerShell part with ps2exe (see DEVELOPMENT.md).
 rem ============================================================
-set "TMPPS=%TEMP%\steam-shutdown-%RANDOM%.ps1"
-powershell -NoProfile -Command "$p='%~f0'; $m='#:PSMAIN'; $t=[IO.File]::ReadAllText($p); $i=$t.LastIndexOf($m); if($i -lt 0){ exit 2 }; [IO.File]::WriteAllText($env:TMPPS, $t.Substring($i+$m.Length), (New-Object Text.UTF8Encoding($true)))"
+set "SS_SELF=%~f0"
+set "SS_TMPPS=%TEMP%\steam-shutdown-%RANDOM%-%RANDOM%.ps1"
+rem Путь передаём через переменную окружения: так он не ломается от
+rem кавычек/апострофов. -Console не передаём аргументом (иначе явный
+rem -Console от пользователя дал бы дубль параметра) — ставим маркер.
+powershell -NoProfile -Command "$p=$env:SS_SELF; $m='#:PSMAIN'; $t=[IO.File]::ReadAllText($p,[Text.Encoding]::UTF8); $i=$t.LastIndexOf($m); if($i -lt 0){ exit 2 }; [IO.File]::WriteAllText($env:SS_TMPPS, $t.Substring($i+$m.Length), (New-Object Text.UTF8Encoding($true)))"
 if errorlevel 1 ( echo Could not unpack the PowerShell part. & pause & exit /b 1 )
-powershell -NoProfile -ExecutionPolicy Bypass -File "%TMPPS%" -Console %*
+set "STEAM_SHUTDOWN_FORCE_CONSOLE=1"
+powershell -NoProfile -ExecutionPolicy Bypass -File "%SS_TMPPS%" %*
 set "RC=%ERRORLEVEL%"
-del "%TMPPS%" >nul 2>&1
+del "%SS_TMPPS%" >nul 2>&1
 exit /b %RC%
 #:PSMAIN
 <#
@@ -33,7 +38,7 @@ exit /b %RC%
       -Once       один проход: показать, что видит программа, и выйти
       -Force      принудительно закрыть программы при выключении (shutdown /f)
       -AllowIdle  разрешить выключение, даже если загрузок при программе не было
-      -Console    консольный режим (по умолчанию для .cmd)
+      -Console    консольный режим (для .cmd и запуска скрипта; у exe его нет)
 #>
 param(
     [switch]$Test,
@@ -54,7 +59,9 @@ $script:OptTest       = [bool]$Test
 $script:OptOnce       = [bool]$Once
 $script:OptForce      = [bool]$Force
 $script:OptAllowIdle  = [bool]$AllowIdle
-$script:OptConsole    = [bool]$Console
+# .cmd выставляет маркер окружения вместо аргумента -Console (чтобы явный
+# -Console от пользователя не давал дубль параметра)
+$script:OptConsole    = ([bool]$Console) -or ($env:STEAM_SHUTDOWN_FORCE_CONSOLE -eq '1')
 # ---------------------- ядро: разбор состояний ----------------------
 function ConvertFrom-AppManifestText {
     param([string]$Text)
@@ -102,10 +109,12 @@ function Get-FinalVerdict {
     if (-not (Test-InstalledFlags $Flags)) {
         return [pscustomobject]@{ Ready = $false; Reason = 'игра не установлена (загрузка прервана)' }
     }
+    # Пауза проверяется независимо от бита 2: установленная игра с паузой
+    # (например, StateFlags 516 = 0x204) — всё равно не готова.
+    if (($Flags -band 0x200) -ne 0) {
+        return [pscustomobject]@{ Ready = $false; Reason = 'обновление на паузе' }
+    }
     if (($Flags -band 2) -ne 0) {
-        if (($Flags -band 0x200) -ne 0) {
-            return [pscustomobject]@{ Ready = $false; Reason = 'обновление на паузе' }
-        }
         return [pscustomobject]@{ Ready = $false; Reason = 'обновление не завершено' }
     }
     if ($HasDownloadingData) {
@@ -148,6 +157,21 @@ function Test-CountdownExpired {
 function Stop-Countdown {
     param([pscustomobject]$Countdown)
     $Countdown.Cancelled = $true
+}
+
+# Финальная проверка перед системной командой выключения: отменённый отсчёт,
+# отменённый гейт ожидания, закрытое окно или отсутствие состояния — стоп.
+function Test-ShutdownBlocked {
+    param(
+        [pscustomobject]$Countdown,
+        [pscustomobject]$Gate,
+        [bool]$FormDisposed = $false
+    )
+    if ($FormDisposed) { return $true }
+    if (-not $Countdown) { return $true }
+    if ($Countdown.Cancelled) { return $true }
+    if ($Gate -and $Gate.Cancelled) { return $true }
+    return $false
 }
 
 function Get-CountdownText {
@@ -249,7 +273,7 @@ function Get-SteamInfo {
     # все дополнительные библиотеки Steam (libraryfolders.vdf)
     $vdf = Join-Path $steamPath 'steamapps\libraryfolders.vdf'
     if (Test-Path -LiteralPath $vdf) {
-        try { $vdfLines = @(Get-Content -LiteralPath $vdf -ErrorAction Stop) }
+        try { $vdfLines = @(Get-Content -LiteralPath $vdf -Encoding UTF8 -ErrorAction Stop) }
         catch { throw ('Не удалось прочитать libraryfolders.vdf: ' + $_.Exception.Message) }
         foreach ($line in $vdfLines) {
             if ($line -match '"path"\s+"([^"]+)"') {
@@ -308,7 +332,7 @@ function Get-SteamSnapshot {
 
         foreach ($m in $manifests) {
             $text = $null
-            try { $text = Get-Content -LiteralPath $m.FullName -Raw -ErrorAction Stop }
+            try { $text = Get-Content -LiteralPath $m.FullName -Raw -Encoding UTF8 -ErrorAction Stop }
             catch {
                 [void]$errors.Add(('Не удалось прочитать {0}: {1}' -f $m.Name, $_.Exception.Message))
                 continue
@@ -406,7 +430,7 @@ function Test-WatchedReady {
             if (-not (Test-Path -LiteralPath $mf)) { continue }
             $found = $true
             try {
-                $text = Get-Content -LiteralPath $mf -Raw -ErrorAction Stop
+                $text = Get-Content -LiteralPath $mf -Raw -Encoding UTF8 -ErrorAction Stop
                 $parsed = ConvertFrom-AppManifestText -Text $text
                 if (-not $parsed.Ok) { $readError = $parsed.Error; break }
                 $flags = [int64]$parsed.Flags
@@ -598,7 +622,7 @@ function Get-CheckReportLines {
 
     if (@($Snapshot.Deferred).Count -gt 0) {
         [void]$lines.Add('')
-        [void]$lines.Add('Отложенные обновления (не качаются, выключению не мешают):')
+        [void]$lines.Add('Отложенные обновления (Steam их не качает; активные в этот раз игры проверяются отдельно):')
         [void]$lines.Add('  ' + (@($Snapshot.Deferred) -join ', '))
     }
 
@@ -619,7 +643,7 @@ function Get-CheckReportLines {
 
 function Get-QuickMenuStatus {
     try { $info = Get-SteamInfo }
-    catch { return [pscustomobject]@{ Text = 'Steam не найден в реестре'; Level = 'Error' } }
+    catch { return [pscustomobject]@{ Text = ('Steam: ошибка данных — ' + $_.Exception.Message); Level = 'Error' } }
     if (-not (Get-Process -Name steam -ErrorAction SilentlyContinue)) {
         return [pscustomobject]@{ Text = 'Steam не запущен'; Level = 'Warn' }
     }
@@ -723,7 +747,7 @@ function Invoke-ConsoleCountdown {
                     Stop-Countdown -Countdown $cd
                     Write-Host ''
                     Write-Host 'Выключение отменено.' -ForegroundColor Yellow
-                    return $false
+                    return 'Cancelled'
                 }
             } catch { $canCancel = $false }
         }
@@ -735,15 +759,29 @@ function Invoke-ConsoleCountdown {
         }
         Start-Sleep -Milliseconds 200
     }
+    # Клавиша могла прийти в последние ~200 мс — проверяем ещё раз до shutdown.
+    if ($canCancel) {
+        try {
+            while ([Console]::KeyAvailable) {
+                [void][Console]::ReadKey($true)
+                Stop-Countdown -Countdown $cd
+            }
+        } catch { }
+    }
+    if ($cd.Cancelled) {
+        Write-Host ''
+        Write-Host 'Выключение отменено.' -ForegroundColor Yellow
+        return 'Cancelled'
+    }
     Write-Host ''
     $res = Invoke-ShutdownNow -Force:$Force
     if ($res.Ok) {
         Write-Host 'Команда выключения отправлена.' -ForegroundColor Green
-        return $true
+        return 'Done'
     }
     Write-Host ('Не удалось выключить (код {0}): {1}' -f $res.Code, $res.Error) -ForegroundColor Red
     Write-ErrorLog -Text ('Не удалось выключить (код {0}): {1}' -f $res.Code, $res.Error)
-    return $false
+    return 'Failed'
 }
 
 function Wait-ConsoleExitKey {
@@ -815,7 +853,8 @@ function Start-ConsoleMode {
             $closeColor = if ($closeRes.Ok) { 'DarkGray' } else { 'Red' }
             Write-Host $closeRes.Message -ForegroundColor $closeColor
             if (-not $closeRes.Ok) { $exitCode = 1; break }
-            [void](Invoke-ConsoleCountdown -Seconds ([int]$script:ShutdownDelay) -Force:$script:OptForce)
+            $cdResult = Invoke-ConsoleCountdown -Seconds ([int]$script:ShutdownDelay) -Force:$script:OptForce
+            if ($cdResult -eq 'Failed') { $exitCode = 1 }
             break
         }
         Start-Sleep -Seconds ([math]::Max(1, [int]$script:CheckSeconds))
@@ -1210,11 +1249,17 @@ function Clear-GuiScreen {
     $controls = @($form.Controls)
     $form.Controls.Clear()
     foreach ($c in $controls) { try { $c.Dispose() } catch { } }
+    # ссылки на освобождённые контролы не держим (страховка от ObjectDisposedException)
+    $script:WaitLog = $null
+    $script:WaitStatusLabel = $null
+    $script:WaitProgress = $null
+    $script:CountdownLabel = $null
+    $script:CountdownBar = $null
 }
 
 function Append-GuiLogText {
     param([string]$Text)
-    if (-not $script:WaitLog) { return }
+    if (-not $script:WaitLog -or $script:WaitLog.IsDisposed) { return }
     if ($Text) {
         $script:WaitLog.AppendText($Text + "`r`n")
     } else {
@@ -1412,8 +1457,8 @@ function Stop-GuiWaiting {
 
 function Update-GuiWaitStatus {
     param([pscustomobject]$Step)
-    if (-not $script:WaitStatusLabel) { return }
-    if (-not $script:WaitProgress) { return }
+    if (-not $script:WaitStatusLabel -or $script:WaitStatusLabel.IsDisposed) { return }
+    if (-not $script:WaitProgress -or $script:WaitProgress.IsDisposed) { return }
     $t = $script:Theme
     $text = ''
     $level = 'Info'
@@ -1584,16 +1629,33 @@ function Complete-GuiCountdown {
         Show-GuiMenu -Message 'Тест завершён: ПК не выключаю.' -MessageLevel 'Good'
         return
     }
-    if ($script:CountdownLabel) { $script:CountdownLabel.Text = 'Выключаю…' }
-    if ($script:CountdownBar) { $script:CountdownBar.Value = 0 }
+    $blocked = {
+        $disposed = ($null -eq $script:Form) -or $script:Form.IsDisposed
+        return (Test-ShutdownBlocked -Countdown $script:Countdown -Gate $script:GuiGate -FormDisposed $disposed)
+    }
+    if (& $blocked) { return }
+    if ($script:CountdownLabel -and -not $script:CountdownLabel.IsDisposed) { $script:CountdownLabel.Text = 'Выключаю…' }
+    if ($script:CountdownBar -and -not $script:CountdownBar.IsDisposed) { $script:CountdownBar.Value = 0 }
     [System.Windows.Forms.Application]::DoEvents()
-    Start-Sleep -Milliseconds 350
+    # Даём надписи отрисоваться, но на каждом шаге проверяем отмену и закрытие
+    # окна: клик «Отменить выключение» или крестик здесь отменяют вызов.
+    $watch = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($watch.ElapsedMilliseconds -lt 350) {
+        if (& $blocked) { return }
+        [System.Windows.Forms.Application]::DoEvents()
+        Start-Sleep -Milliseconds 25
+    }
+    # Разбираем накопившиеся сообщения ещё раз и проверяем перед самой командой.
+    [System.Windows.Forms.Application]::DoEvents()
+    if (& $blocked) { return }
+    if ($null -eq $script:Form -or $script:Form.IsDisposed) { return }
     $script:Form.Visible = $false
     $res = Invoke-ShutdownNow -Force:$script:OptForce
     if ($res.Ok) {
-        $script:Form.Close()
+        if ($script:Form -and -not $script:Form.IsDisposed) { $script:Form.Close() }
         return
     }
+    if ($null -eq $script:Form -or $script:Form.IsDisposed) { return }
     $script:Form.Visible = $true
     Write-ErrorLog -Text ('Не удалось выключить (код {0}): {1}' -f $res.Code, $res.Error)
     Show-GuiMenu -Message ('Не удалось выключить (код {0}): {1}. ПК не выключен.' -f $res.Code, $res.Error) -MessageLevel 'Error'
@@ -1603,10 +1665,10 @@ function Invoke-GuiCountdownTick {
     if (-not $script:Countdown) { return }
     if ($script:Countdown.Cancelled) { return }
     $left = Get-CountdownRemaining -Countdown $script:Countdown
-    if ($script:CountdownLabel) {
+    if ($script:CountdownLabel -and -not $script:CountdownLabel.IsDisposed) {
         $script:CountdownLabel.Text = Get-CountdownText -Seconds $left
     }
-    if ($script:CountdownBar) {
+    if ($script:CountdownBar -and -not $script:CountdownBar.IsDisposed) {
         $frac = 0
         if ($script:Countdown.TotalSeconds -gt 0) { $frac = $left / $script:Countdown.TotalSeconds }
         $script:CountdownBar.Value = [double]$frac
@@ -1765,6 +1827,12 @@ function Start-GuiApp {
 
 # ---------------------- точка входа ----------------------
 $script:ExitCode = 0
+# У exe, собранного ps2exe с -noConsole, нет консоли (Write-Host в него не
+# выводит). Консольный режим — это .cmd / powershell.exe; если exe запустили
+# с -Console, открываем окно программы (с учётом -Test/-Once), а не молчим.
+if ($Host.Name -eq 'PSRunspace-Host' -and $script:OptConsole -and [Environment]::UserInteractive) {
+    $script:OptConsole = $false
+}
 if ($script:OptConsole -or -not [Environment]::UserInteractive) {
     $script:ExitCode = Start-ConsoleMode -TestMode $script:OptTest -OnceMode $script:OptOnce
 } else {
