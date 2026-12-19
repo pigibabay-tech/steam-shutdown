@@ -9,16 +9,23 @@ rem  console mode. The public windowed exe is built from the same
 rem  PowerShell part with ps2exe (see DEVELOPMENT.md).
 rem ============================================================
 set "SS_SELF=%~f0"
-set "SS_TMPPS=%TEMP%\steam-shutdown-%RANDOM%-%RANDOM%.ps1"
+rem Уникальная временная папка: одновременные запуски .cmd не конфликтуют
+rem (mkdir атомарен; при совпадении имени берём следующую пару %RANDOM%).
+:ss_mktemp
+set "SS_TMPDIR=%TEMP%\steam-shutdown-%RANDOM%-%RANDOM%"
+mkdir "%SS_TMPDIR%" >nul 2>&1
+if errorlevel 1 goto ss_mktemp
+set "SS_TMPPS=%SS_TMPDIR%\steam-shutdown.ps1"
 rem Путь передаём через переменную окружения: так он не ломается от
 rem кавычек/апострофов. -Console не передаём аргументом (иначе явный
 rem -Console от пользователя дал бы дубль параметра) — ставим маркер.
 powershell -NoProfile -Command "$p=$env:SS_SELF; $m='#:PSMAIN'; $t=[IO.File]::ReadAllText($p,[Text.Encoding]::UTF8); $i=$t.LastIndexOf($m); if($i -lt 0){ exit 2 }; [IO.File]::WriteAllText($env:SS_TMPPS, $t.Substring($i+$m.Length), (New-Object Text.UTF8Encoding($true)))"
-if errorlevel 1 ( echo Could not unpack the PowerShell part. & pause & exit /b 1 )
+if errorlevel 1 ( echo Could not unpack the PowerShell part. & rd /s /q "%SS_TMPDIR%" >nul 2>&1 & pause & exit /b 1 )
 set "STEAM_SHUTDOWN_FORCE_CONSOLE=1"
 powershell -NoProfile -ExecutionPolicy Bypass -File "%SS_TMPPS%" %*
 set "RC=%ERRORLEVEL%"
 del "%SS_TMPPS%" >nul 2>&1
+rd /s /q "%SS_TMPDIR%" >nul 2>&1
 exit /b %RC%
 #:PSMAIN
 <#
@@ -55,6 +62,11 @@ $script:CheckSeconds  = 30
 $script:ShutdownDelay = 120
 $script:CloseSteam    = $true
 $script:ErrorLogPath  = $null   # можно переопределить путь журнала ошибок (используется в тестах)
+# Точки подмены для тестов (в обычной работе — $null/$false):
+$script:StartProcessHook  = $null   # { param($FilePath,$ArgumentList,$WindowStyle) -> объект с ExitCode }
+$script:SteamProcessHook  = $null   # { } -> $true/$false (запущен ли процесс steam)
+$script:SteamInfoHook     = $null   # { } -> объект Info (Path/Exe/Libraries)
+$script:SkipExitKeyWait   = $false  # true — не ждать клавишу в консольном режиме
 $script:OptTest       = [bool]$Test
 $script:OptOnce       = [bool]$Once
 $script:OptForce      = [bool]$Force
@@ -71,7 +83,11 @@ function ConvertFrom-AppManifestText {
     if ($Text -notmatch '"StateFlags"\s+"(\d+)"') {
         return [pscustomobject]@{ Ok = $false; Error = 'нет поля StateFlags'; Name = ''; Flags = $null }
     }
-    $flags = [int64]$Matches[1]
+    $flags = [int64]0
+    try { $flags = [int64]$Matches[1] }
+    catch {
+        return [pscustomobject]@{ Ok = $false; Error = 'некорректное значение StateFlags'; Name = ''; Flags = $null }
+    }
     $name = ''
     if ($Text -match '"name"\s+"([^"]*)"') { $name = $Matches[1] }
     return [pscustomobject]@{ Ok = $true; Error = $null; Name = $name; Flags = $flags }
@@ -84,9 +100,12 @@ function Test-InstalledFlags {
 
 function Test-ActiveFlags {
     param([int64]$Flags)
-    # Активные биты: скачивание, распаковка, установка, проверка целостности и т.п.
-    # Бит 4 ("полностью установлено") сюда не входит.
+    # Активные биты: скачивание, распаковка, установка, проверка целостности,
+    # перенастройка, добавление файлов и т.п. Сюда входят 0x2000 (Reconfiguring),
+    # 0x4000 (Validating), 0x8000 (AddingFiles). Бит 4 ("полностью установлено")
+    # сюда не входит.
     $activeMask = 0x00000100 + 0x00000400 + 0x00000800 + 0x00001000 + `
+                  0x00002000 + 0x00004000 + 0x00008000 + `
                   0x00010000 + 0x00020000 + 0x00040000 + 0x00080000 + `
                   0x00100000 + 0x00200000 + 0x00400000 + 0x00800000
     if (($Flags -band $activeMask) -ne 0) { return $true }
@@ -108,6 +127,10 @@ function Get-FinalVerdict {
     }
     if (-not (Test-InstalledFlags $Flags)) {
         return [pscustomobject]@{ Ready = $false; Reason = 'игра не установлена (загрузка прервана)' }
+    }
+    # Файлы отсутствуют или повреждены — установка не завершена, не готово.
+    if (($Flags -band (0x20 + 0x80)) -ne 0) {
+        return [pscustomobject]@{ Ready = $false; Reason = 'файлы игры отсутствуют или повреждены' }
     }
     # Пауза проверяется независимо от бита 2: установленная игра с паузой
     # (например, StateFlags 516 = 0x204) — всё равно не готова.
@@ -250,23 +273,10 @@ function Write-ErrorLog {
 }
 
 # ---------------------- поиск Steam ----------------------
-function Get-SteamInfo {
-    $steamPath = $null
-    $keys = @(
-        'HKCU:\Software\Valve\Steam',
-        'HKLM:\SOFTWARE\WOW6432Node\Valve\Steam',
-        'HKLM:\SOFTWARE\Valve\Steam'
-    )
-    foreach ($k in $keys) {
-        try {
-            $p = Get-ItemProperty -Path $k -ErrorAction Stop
-            if ($p.PSObject.Properties.Name -contains 'SteamPath' -and $p.SteamPath)      { $steamPath = $p.SteamPath;   break }
-            if ($p.PSObject.Properties.Name -contains 'InstallPath' -and $p.InstallPath)  { $steamPath = $p.InstallPath; break }
-        } catch { }
-    }
-    if (-not $steamPath) { throw 'Не удалось найти Steam в реестре Windows.' }
-
-    $steamPath = ($steamPath -replace '/', '\').TrimEnd('\')
+# Собирает объект Info по уже найденному пути Steam (вынесено для тестов).
+function Resolve-SteamLibraries {
+    param([string]$SteamPath)
+    $steamPath = ($SteamPath -replace '/', '\').TrimEnd('\')
     $libs = New-Object System.Collections.Generic.List[string]
     [void]$libs.Add((Join-Path $steamPath 'steamapps'))
 
@@ -297,7 +307,31 @@ function Get-SteamInfo {
     }
 }
 
+function Get-SteamInfo {
+    if ($script:SteamInfoHook) { return (& $script:SteamInfoHook) }
+    $steamPath = $null
+    $keys = @(
+        'HKCU:\Software\Valve\Steam',
+        'HKLM:\SOFTWARE\WOW6432Node\Valve\Steam',
+        'HKLM:\SOFTWARE\Valve\Steam'
+    )
+    foreach ($k in $keys) {
+        try {
+            $p = Get-ItemProperty -Path $k -ErrorAction Stop
+            if ($p.PSObject.Properties.Name -contains 'SteamPath' -and $p.SteamPath)      { $steamPath = $p.SteamPath;   break }
+            if ($p.PSObject.Properties.Name -contains 'InstallPath' -and $p.InstallPath)  { $steamPath = $p.InstallPath; break }
+        } catch { }
+    }
+    if (-not $steamPath) { throw 'Не удалось найти Steam в реестре Windows.' }
+    return (Resolve-SteamLibraries -SteamPath $steamPath)
+}
+
 # ---------------------- снимок состояния ----------------------
+function Test-SteamProcessRunning {
+    if ($script:SteamProcessHook) { return [bool](& $script:SteamProcessHook) }
+    try { return [bool](Get-Process -Name steam -ErrorAction SilentlyContinue) } catch { return $false }
+}
+
 function Get-SteamSnapshot {
     param(
         [pscustomobject]$Info,
@@ -315,7 +349,7 @@ function Get-SteamSnapshot {
 
     $running = $true
     if (-not $SkipProcessCheck) {
-        $running = [bool](Get-Process -Name steam -ErrorAction SilentlyContinue)
+        $running = Test-SteamProcessRunning
     }
 
     foreach ($lib in @($Info.Libraries)) {
@@ -337,7 +371,11 @@ function Get-SteamSnapshot {
                 [void]$errors.Add(('Не удалось прочитать {0}: {1}' -f $m.Name, $_.Exception.Message))
                 continue
             }
-            $parsed = ConvertFrom-AppManifestText -Text $text
+            try { $parsed = ConvertFrom-AppManifestText -Text $text }
+            catch {
+                [void]$errors.Add(('Не удалось разобрать {0}: {1}' -f $m.Name, $_.Exception.Message))
+                continue
+            }
             if (-not $parsed.Ok) {
                 [void]$errors.Add(('Повреждён {0}: {1}' -f $m.Name, $parsed.Error))
                 continue
@@ -415,17 +453,24 @@ function Test-WatchedReady {
     $notReady = New-Object System.Collections.ArrayList
     $errors   = New-Object System.Collections.ArrayList
 
+    # Проверяем доступность всех библиотек сразу, а не только до первого
+    # найденного манифеста; ошибка чтения любой библиотеки — не готово.
+    $availableLibs = @()
+    foreach ($lib in @($Info.Libraries)) {
+        if (-not (Test-Path -LiteralPath $lib)) {
+            [void]$errors.Add(('Библиотека недоступна: {0}' -f $lib))
+        } else {
+            $availableLibs += $lib
+        }
+    }
+
     foreach ($id in @($Watched.Keys)) {
         $found = $false
         $flags = $null
         $name  = [string]$Watched[$id]
         $readError = $null
 
-        foreach ($lib in @($Info.Libraries)) {
-            if (-not (Test-Path -LiteralPath $lib)) {
-                [void]$errors.Add(('Библиотека недоступна: {0}' -f $lib))
-                continue
-            }
+        foreach ($lib in $availableLibs) {
             $mf = Join-Path $lib ("appmanifest_{0}.acf" -f $id)
             if (-not (Test-Path -LiteralPath $mf)) { continue }
             $found = $true
@@ -452,8 +497,7 @@ function Test-WatchedReady {
         }
 
         $hasDl = $false
-        foreach ($lib in @($Info.Libraries)) {
-            if (-not (Test-Path -LiteralPath $lib)) { continue }
+        foreach ($lib in $availableLibs) {
             $d = Join-Path (Join-Path $lib 'downloading') $id
             if (Test-Path -LiteralPath $d) {
                 try {
@@ -644,7 +688,7 @@ function Get-CheckReportLines {
 function Get-QuickMenuStatus {
     try { $info = Get-SteamInfo }
     catch { return [pscustomobject]@{ Text = ('Steam: ошибка данных — ' + $_.Exception.Message); Level = 'Error' } }
-    if (-not (Get-Process -Name steam -ErrorAction SilentlyContinue)) {
+    if (-not (Test-SteamProcessRunning)) {
         return [pscustomobject]@{ Text = 'Steam не запущен'; Level = 'Warn' }
     }
     $snap = Get-SteamSnapshot -Info $info -Watched @{} -SizeCache @{} -SkipProcessCheck -SkipSizes
@@ -690,7 +734,11 @@ function Close-SteamForShutdown {
         return [pscustomobject]@{ Ok = $false; Cancelled = $false; Message = 'steam.exe не найден — выключение не запускаю.' }
     }
     try {
-        Start-Process -FilePath $Info.Exe -ArgumentList '-shutdown' -WindowStyle Hidden -ErrorAction Stop
+        if ($script:StartProcessHook) {
+            [void](& $script:StartProcessHook -FilePath $Info.Exe -ArgumentList @('-shutdown') -WindowStyle 'Hidden')
+        } else {
+            Start-Process -FilePath $Info.Exe -ArgumentList '-shutdown' -WindowStyle Hidden -ErrorAction Stop
+        }
     } catch {
         Write-ErrorLog -Text ('Не удалось закрыть Steam: ' + $_.Exception.Message)
         return [pscustomobject]@{ Ok = $false; Cancelled = $false; Message = ('Не удалось закрыть Steam: ' + $_.Exception.Message) }
@@ -701,12 +749,12 @@ function Close-SteamForShutdown {
         if ($Gate -and $Gate.Cancelled) {
             return [pscustomobject]@{ Ok = $false; Cancelled = $true; Message = 'Ожидание остановлено.' }
         }
-        if (-not (Get-Process -Name steam -ErrorAction SilentlyContinue)) {
+        if (-not (Test-SteamProcessRunning)) {
             return [pscustomobject]@{ Ok = $true; Cancelled = $false; Message = 'Steam закрыт.' }
         }
         Start-Sleep -Milliseconds 250
     }
-    if (-not (Get-Process -Name steam -ErrorAction SilentlyContinue)) {
+    if (-not (Test-SteamProcessRunning)) {
         return [pscustomobject]@{ Ok = $true; Cancelled = $false; Message = 'Steam закрыт.' }
     }
     Write-ErrorLog -Text ('Steam не закрылся за {0} с — выключение не запускаю.' -f $TimeoutSeconds)
@@ -717,7 +765,11 @@ function Invoke-ShutdownNow {
     param([switch]$Force)
     $shutdownArgs = Get-ShutdownArguments -Seconds 0 -Force:$Force
     try {
-        $p = Start-Process -FilePath 'shutdown.exe' -ArgumentList $shutdownArgs -WindowStyle Hidden -Wait -PassThru -ErrorAction Stop
+        if ($script:StartProcessHook) {
+            $p = & $script:StartProcessHook -FilePath 'shutdown.exe' -ArgumentList $shutdownArgs -WindowStyle 'Hidden'
+        } else {
+            $p = Start-Process -FilePath 'shutdown.exe' -ArgumentList $shutdownArgs -WindowStyle Hidden -Wait -PassThru -ErrorAction Stop
+        }
         if ($p.ExitCode -eq 0) {
             return [pscustomobject]@{ Ok = $true; Code = 0; Error = $null }
         }
@@ -785,6 +837,7 @@ function Invoke-ConsoleCountdown {
 }
 
 function Wait-ConsoleExitKey {
+    if ($script:SkipExitKeyWait) { return }
     if (-not [Console]::IsInputRedirected) {
         Write-Host ''
         Write-Host 'Нажмите любую клавишу, чтобы закрыть окно...' -ForegroundColor DarkGray
