@@ -9,8 +9,11 @@
 src/        исходники: steam-shutdown.cmd (batch-заголовок + PowerShell-часть)
 tests/      Pester-тесты ядра (SteamShutdown.Tests.ps1)
 dist/       собранный exe (в git не попадает, публикуется в Releases)
+.github/    workflow сборки и подписи exe (sign.yml)
+signing/    конфигурация артефакта для SignPath
 LICENSE     лицензия MIT
 README.md   описание для пользователя
+SIGNING.md  политика подписи кода (Code signing policy)
 ROADMAP.md  планы развития
 ```
 
@@ -290,6 +293,69 @@ $pe = [BitConverter]::ToInt32($b, 0x3c)
 [BitConverter]::ToUInt16($b, $pe + 24 + 68)
 ```
 
+## Подпись exe (SignPath Foundation)
+
+Релиз 1.1.0 не подписан (SmartScreen может предупреждать). Для будущих релизов
+подготовлена бесплатная подпись для открытых проектов через
+[SignPath Foundation](https://signpath.org): сертификат выпускается на SignPath
+Foundation (ключ у них в HSM), подписываются только сборки, автоматически
+собранные из этого репозитория в GitHub Actions.
+
+Что лежит в репозитории:
+
+- `.github/workflows/sign.yml` — ручной запуск (`workflow_dispatch`, входной
+  параметр `tag` вида `v1.1.0`): checkout тега, проверка совпадения
+  `$script:AppVersion` с тегом, сборка exe из `src\steam-shutdown.cmd` через
+  ps2exe 1.0.18 (те же параметры, что в «Сборке exe» выше), выгрузка
+  неподписанного exe артефактом, запрос на подпись в SignPath, ожидание
+  одобрения, проверка `Get-AuthenticodeSignature` (`Status = Valid`), выгрузка
+  подписанного exe артефактом и замена asset `steam-shutdown.exe` в релизе тега
+  (`gh release upload --clobber`). В Summary workflow печатаются SHA-256
+  подписанного exe, подписант и ссылка на запрос подписи.
+- `signing/artifact-configuration.xml` — конфигурация артефакта для SignPath
+  (slug `steam-shutdown-exe`): zip с `steam-shutdown.exe` в корне, проверка
+  метаданных PE-файла (`product-name`, `product-version`, `file-version`,
+  `company-name`, `copyright`) и обязательного параметра `version`
+  (`X.Y.Z.0` из тега).
+- `SIGNING.md` — **Code signing policy** (обязательный текст SignPath, роли,
+  приватность), ссылка на него есть в README.
+
+Что нужно настроить при подаче заявки (пока не сделано):
+
+1. Заявка в SignPath Foundation: https://signpath.org/apply — открытый проект с
+   лицензией MIT, уже выпущенный (v1.0.0–v1.1.0), активный; публикация только
+   своих сборок из репозитория.
+2. В SignPath: организация, Trusted Build System **GitHub.com**, проект
+   `steam-shutdown`, signing policy `release-signing`, артефакт-конфигурация
+   `steam-shutdown-exe` с содержимым `signing/artifact-configuration.xml`,
+   установить SignPath GitHub App на репозиторий. Каждый запрос подписи
+   подтверждается вручную в SignPath (approver — владелец репозитория).
+3. В GitHub: секрет `SIGNPATH_API_TOKEN` (токен пользователя с правом submitter
+   в проекте/политике) и переменные репозитория `SIGNPATH_ORGANIZATION_ID`,
+   `SIGNPATH_PROJECT_SLUG` (`steam-shutdown`), `SIGNPATH_SIGNING_POLICY_SLUG`
+   (`release-signing`), `SIGNPATH_ARTIFACT_CONFIGURATION_SLUG`
+   (`steam-shutdown-exe`) — у переменных есть значения по умолчанию из workflow;
+   включить MFA в GitHub и SignPath.
+4. Убрать из `SIGNING.md` пометку о том, что заявка ещё не подана.
+
+Как выпускать подписанный релиз (после одобрения):
+
+1. Поднять версию в `src\steam-shutdown.cmd` и доках, закоммитить, поставить
+   тег `vX.Y.Z` и запушить его; создать GitHub Release.
+2. В Actions запустить workflow **Build and sign exe** с входом `tag` = `vX.Y.Z`;
+   одобрить запрос подписи в SignPath. Workflow сам заменит asset в релизе
+   подписанным exe и напечатает его SHA-256.
+3. Обновить SHA-256 в README/DEVELOPMENT/release notes на хэш подписанного exe
+   (он отличается от локальной неподписанной сборки: ps2exe не воспроизводит
+   байты один в один). Локальная сборка остаётся для разработки и проверок;
+   в релиз идёт только exe из workflow.
+
+Ограничения: подпись бесплатна только при соблюдении условий SignPath
+Foundation (весь код открыт без проприетарных компонентов, подпись только своих
+сборок из репозитория, ручное одобрение каждого релиза, MFA); заявку могут не
+одобрить; в подписи издателем указан SignPath Foundation, а не владелец
+репозитория.
+
 ## Проверка целостности
 
 SHA-256 файла `steam-shutdown.exe` версии 1.1.0 (сборка ps2exe 1.0.18, x64,
@@ -401,7 +467,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Set-Location 'D:\п�
 ## Известные ограничения
 
 - Exe не подписан сертификатом — SmartScreen может предупреждать при первом
-  запуске.
+  запуске (подготовка бесплатной подписи для будущих релизов — см. «Подпись exe
+  (SignPath Foundation)»).
 - Настройки (минуты тишины, интервал, задержка) меняются только в исходнике;
   своего экрана настроек в 1.1.0 нет.
 - Журнал пишет только ошибки; подробного лога каждого цикла проверки нет.

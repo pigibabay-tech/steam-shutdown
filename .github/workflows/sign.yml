@@ -1,0 +1,129 @@
+# Сборка exe из исходников тега и подпись через SignPath Foundation.
+# Запускается только вручную (workflow_dispatch).
+# Настройка секретов/переменных и порядок релиза — в DEVELOPMENT.md, раздел «Подпись exe (SignPath Foundation)».
+name: Build and sign exe
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Тег релиза вида vX.Y.Z (например, v1.1.0)'
+        required: true
+        type: string
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  build-sign:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.tag }}
+          fetch-depth: 0
+
+      - name: Build exe from source (ps2exe 1.0.18)
+        id: build
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = '${{ inputs.tag }}'
+          if ($tag -notmatch '^v(\d+\.\d+\.\d+)$') { throw "Тег должен быть вида vX.Y.Z: $tag" }
+          $ver = $Matches[1]
+          $exeVersion = "$ver.0"
+          $src = (Resolve-Path 'src\steam-shutdown.cmd').Path
+          $text = [IO.File]::ReadAllText($src, [Text.Encoding]::UTF8)
+          if ($text -notmatch ("AppVersion\s*=\s*'" + [regex]::Escape($ver) + "'")) {
+            throw "AppVersion в исходнике не совпадает с тегом $tag"
+          }
+          $marker = '#:PSMAIN'
+          $ps = $text.Substring($text.LastIndexOf($marker) + $marker.Length)
+          $ps1 = Join-Path $env:RUNNER_TEMP 'steam-shutdown-build.ps1'
+          [IO.File]::WriteAllText($ps1, $ps, (New-Object Text.UTF8Encoding($true)))
+          $modDir = Join-Path $env:RUNNER_TEMP 'psmodules'
+          Save-Module -Name ps2exe -RequiredVersion 1.0.18 -Path $modDir -Force
+          Import-Module (Join-Path $modDir 'ps2exe\1.0.18\ps2exe.psd1') -Force
+          New-Item -ItemType Directory -Path 'dist' -Force | Out-Null
+          Invoke-ps2exe -inputFile $ps1 -outputFile (Join-Path (Get-Location) 'dist\steam-shutdown.exe') `
+            -noConsole -STA -x64 -version $exeVersion `
+            -title 'Steam Shutdown' `
+            -description 'Выключает компьютер после завершения загрузок Steam' `
+            -company 'pigibabay-tech' -product 'Steam Shutdown' `
+            -copyright 'Copyright (c) 2026 pigibabay-tech' -noOutput
+          [IO.File]::AppendAllText($env:GITHUB_OUTPUT, "exeVersion=$exeVersion`n", (New-Object Text.UTF8Encoding($false)))
+          $hash = (Get-FileHash 'dist\steam-shutdown.exe' -Algorithm SHA256).Hash.ToLower()
+          Write-Host ("Unsigned SHA-256: {0}" -f $hash)
+
+      - name: Upload unsigned exe for signing
+        id: upload-unsigned
+        uses: actions/upload-artifact@v7
+        with:
+          name: unsigned-steam-shutdown
+          path: dist\steam-shutdown.exe
+          if-no-files-found: error
+
+      - name: Sign via SignPath Foundation
+        id: sign
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'steam-shutdown' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG || 'steam-shutdown-exe' }}
+          github-artifact-id: ${{ steps.upload-unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 3600
+          output-artifact-directory: signed
+          parameters: |
+            version: "${{ steps.build.outputs.exeVersion }}"
+
+      - name: Verify signature and collect signed exe
+        id: verify
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = Get-ChildItem -Path 'signed' -Recurse -Filter 'steam-shutdown.exe' -File | Select-Object -First 1
+          if (-not $exe) { throw 'Подписанный steam-shutdown.exe не найден в каталоге signed' }
+          $sig = Get-AuthenticodeSignature -FilePath $exe.FullName
+          if ($sig.Status -ne 'Valid') { throw "Подпись недействительна: $($sig.Status) — $($sig.StatusMessage)" }
+          $hash = (Get-FileHash $exe.FullName -Algorithm SHA256).Hash.ToLower()
+          $signer = $sig.SignerCertificate.Subject
+          Write-Host ("Signed SHA-256: {0}" -f $hash)
+          Write-Host ("Signer: {0}" -f $signer)
+          New-Item -ItemType Directory -Path 'signed-out' -Force | Out-Null
+          Copy-Item $exe.FullName 'signed-out\steam-shutdown.exe' -Force
+          $summary = @(
+            '## Подписанный steam-shutdown.exe',
+            '',
+            ('- Тег: `${{ inputs.tag }}`'),
+            ('- SHA-256: `{0}`' -f $hash),
+            ('- Подписант: {0}' -f $signer),
+            ('- Запрос на подпись: ${{ steps.sign.outputs.signing-request-web-url }}')
+          ) -join "`n"
+          [IO.File]::AppendAllText($env:GITHUB_STEP_SUMMARY, $summary + "`n", (New-Object Text.UTF8Encoding($false)))
+
+      - name: Upload signed exe artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: signed-steam-shutdown
+          path: signed-out\steam-shutdown.exe
+          if-no-files-found: error
+
+      - name: Upload signed exe to GitHub Release
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $tag = '${{ inputs.tag }}'
+          $repo = '${{ github.repository }}'
+          & gh release view $tag --repo $repo --json tagName 2>$null | Out-Null
+          if ($LASTEXITCODE -ne 0) {
+            throw "Релиз $tag не найден: создайте его и загрузите signed-out\steam-shutdown.exe вручную или повторите workflow"
+          }
+          & gh release upload $tag signed-out\steam-shutdown.exe --repo $repo --clobber
+          if ($LASTEXITCODE -ne 0) { throw "Не удалось загрузить exe в релиз $tag" }

@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Конфигурация артефакта для SignPath (slug: steam-shutdown-exe).
+  На вход подаётся zip от actions/upload-artifact с одним файлом
+  steam-shutdown.exe в корне. Проверяются метаданные exe (имя продукта,
+  версия, издатель, копирайт) и параметр version из workflow.
+-->
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <parameters>
+    <parameter name="version" required="true" />
+  </parameters>
+  <zip-file>
+    <pe-file path="steam-shutdown.exe"
+             product-name="Steam Shutdown"
+             product-version="${version}"
+             file-version="${version}"
+             company-name="pigibabay-tech"
+             copyright="Copyright (c) 2026 pigibabay-tech"
+             original-filename="steam-shutdown.exe">
+      <authenticode-sign />
+    </pe-file>
+  </zip-file>
+</artifact-configuration>
